@@ -1,148 +1,235 @@
 import streamlit as st
 import pandas as pd
-import matplotlib.pyplot as plt
-from xgboost import XGBClassifier
+import joblib
+import numpy as np
 
-# -------------------------------------------------
-# Page config
-# -------------------------------------------------
-st.set_page_config(
-    page_title="FC Barcelona Match Predictor",
-    layout="wide"
-)
+# =====================================
+# CONFIG
+# =====================================
+MODEL_FILE = "models/global_xgb_calibrated.pkl"
+DATA_FILE = "data/general_matches.csv"
+ELO_FILE = "data/elo_clean.csv"
 
-# -------------------------------------------------
-# Load data (cached)
-# -------------------------------------------------
+FEATURES = [
+    "team_gf_avg_5",
+    "team_ga_avg_5",
+    "team_pts_avg_5",
+    "opp_gf_avg_5",
+    "opp_ga_avg_5",
+    "opp_pts_avg_5",
+    "elo_diff",
+    "home",
+    "competition"
+]
+
+COMPETITION_CODE = {
+    "League": 0,
+    "Champions League": 1
+}
+
+# =====================================
+# LOAD DATA & MODEL
+# =====================================
 @st.cache_data
 def load_data():
-    team_state = pd.read_csv("data/team_state.csv")
-    elo_latest = pd.read_csv("data/team_elo_latest.csv")
+    df = pd.read_csv(DATA_FILE, parse_dates=["date"])
+    elo = pd.read_csv(ELO_FILE, parse_dates=["date"])
+    return df, elo
 
-    form_df = pd.read_csv(
-        "data/barca_with_opponent_form.csv",
-        parse_dates=["date"]
-    )
-    elo_hist = pd.read_csv(
-        "data/barca_with_elo.csv",
-        parse_dates=["date"]
-    )
-
-    # Merge training dataset
-    train_df = form_df.merge(
-        elo_hist,
-        on=["date", "home", "result_label"],
-        how="inner"
-    ).sort_values("date")
-
-    return team_state, elo_latest, train_df
-
-team_state, elo_latest, train_df = load_data()
-
-# -------------------------------------------------
-# Train model (cached)
-# -------------------------------------------------
 @st.cache_resource
-def train_model(df):
-    FEATURES = [
-        "gf_avg_5", "ga_avg_5", "pts_avg_5",
-        "opp_gf_avg_5", "opp_ga_avg_5", "opp_pts_avg_5",
-        "pts_diff_5",
-        "team_elo", "opp_elo", "elo_diff",
-        "home"
-    ]
+def load_model():
+    return joblib.load(MODEL_FILE)
 
-    X = df[FEATURES]
-    y = df["result_label"]
+df, elo_df = load_data()
 
-    model = XGBClassifier(
-        objective="multi:softprob",
-        num_class=3,
-        n_estimators=400,
-        max_depth=4,
-        learning_rate=0.04,
-        subsample=0.85,
-        colsample_bytree=0.85,
-        eval_metric="mlogloss",
-        random_state=42
-    )
+df["season"] = df["date"].apply(
+    lambda d: d.year if d.month >= 8 else d.year - 1
+)
 
-    model.fit(X, y)
-    return model, FEATURES
+model = load_model()
 
-model, FEATURES = train_model(train_df)
 
-# -------------------------------------------------
-# Sidebar controls
-# -------------------------------------------------
-st.sidebar.title("Match Setup")
+# =====================================
+# HELPERS
+# =====================================
+def latest_form(team, before_date):
+    rows = df[(df["team"] == team) & (df["date"] < before_date)].sort_values("date")
+    if len(rows) < 5:
+        return None
+    r = rows.iloc[-1]
+    return r["team_gf_avg_5"], r["team_ga_avg_5"], r["team_pts_avg_5"]
 
-teams = sorted(team_state["team"].unique())
-teams.remove("Barcelona")
+def latest_elo(team, before_date):
+    rows = elo_df[(elo_df["Team"] == team) & (elo_df["date"] <= before_date)]
+    if len(rows) == 0:
+        return None
+    return rows.sort_values("date").iloc[-1]["Elo"]
 
-opponent = st.sidebar.selectbox("Opponent", teams)
-venue = st.sidebar.radio("Venue", ["Home", "Away"])
-HOME = 1 if venue == "Home" else 0
+def simulate_match(probs, n=1000):
+    outcomes = np.random.choice(["Loss", "Draw", "Win"], size=n, p=probs)
+    return {
+        "Loss": (outcomes == "Loss").mean(),
+        "Draw": (outcomes == "Draw").mean(),
+        "Win":  (outcomes == "Win").mean()
+    }
 
-# -------------------------------------------------
-# Build inference row (THIS IS THE IMPORTANT PART)
-# -------------------------------------------------
-barca_form = team_state[team_state["team"] == "Barcelona"].iloc[0]
-opp_form = team_state[team_state["team"] == opponent].iloc[0]
+# =====================================
+# SEASON SIMULATION
+# =====================================
+def simulate_season(model, df, elo_df, season_year, n_sims=1000):
+    season_df = df[
+        (df["season"] == season_year) &
+        (df["competition"] == 0)
+    ].copy()
 
-barca_elo = elo_latest[elo_latest["team"] == "Barcelona"]["team_elo"].values[0]
-opp_elo = elo_latest[elo_latest["team"] == opponent]["team_elo"].values[0]
+    teams = sorted(season_df["team"].unique())
+    future_matches = season_df.sort_values("date")
 
-next_match = pd.DataFrame([{
-    "gf_avg_5": barca_form["gf_avg_5"],
-    "ga_avg_5": barca_form["ga_avg_5"],
-    "pts_avg_5": barca_form["pts_avg_5"],
+    simulations = []
 
-    "opp_gf_avg_5": opp_form["gf_avg_5"],
-    "opp_ga_avg_5": opp_form["ga_avg_5"],
-    "opp_pts_avg_5": opp_form["pts_avg_5"],
+    for _ in range(n_sims):
+        points = {t: 0 for t in teams}
 
-    "pts_diff_5": barca_form["pts_avg_5"] - opp_form["pts_avg_5"],
+        for _, row in future_matches.iterrows():
+            team = row["team"]
+            opp = row["opponent"]
+            date = row["date"]
+            home = row["home"]
 
-    "team_elo": barca_elo,
-    "opp_elo": opp_elo,
-    "elo_diff": barca_elo - opp_elo,
+            t_form = latest_form(team, date)
+            o_form = latest_form(opp, date)
+            if t_form is None or o_form is None:
+                continue
 
-    "home": HOME
-}])
+            tgf, tga, tpts = t_form
+            ogf, oga, opts = o_form
 
-# -------------------------------------------------
-# Predict
-# -------------------------------------------------
-probs = model.predict_proba(next_match)[0]
+            t_elo = latest_elo(team, date)
+            o_elo = latest_elo(opp, date)
+            if t_elo is None or o_elo is None:
+                continue
 
-# -------------------------------------------------
+            X = pd.DataFrame([{
+                "team_gf_avg_5": tgf,
+                "team_ga_avg_5": tga,
+                "team_pts_avg_5": tpts,
+                "opp_gf_avg_5": ogf,
+                "opp_ga_avg_5": oga,
+                "opp_pts_avg_5": opts,
+                "elo_diff": t_elo - o_elo,
+                "home": home,
+                "competition": 0
+            }])
+
+            probs = model.predict_proba(X)[0]
+            outcome = np.random.choice(["Loss", "Draw", "Win"], p=probs)
+
+            if outcome == "Win":
+                points[team] += 3
+            elif outcome == "Draw":
+                points[team] += 1
+                points[opp] += 1
+            else:
+                points[opp] += 3
+
+        simulations.append(points)
+
+    return pd.DataFrame(simulations)
+
+def summarize_season(sim_df):
+    summary = []
+    n_teams = len(sim_df.columns)
+
+    for team in sim_df.columns:
+        pts = sim_df[team]
+        ranks = sim_df.rank(axis=1, ascending=False)
+
+        summary.append({
+            "Team": team,
+            "Avg Points": round(pts.mean(), 1),
+            "Title %": round((ranks[team] == 1).mean() * 100, 1),
+            "Top 4 %": round((ranks[team] <= 4).mean() * 100, 1),
+            "Relegation %": round((ranks[team] > n_teams - 3).mean() * 100, 1)
+        })
+
+    return pd.DataFrame(summary).sort_values("Avg Points", ascending=False)
+
+# =====================================
 # UI
-# -------------------------------------------------
-st.title("🔵🔴 FC Barcelona Match Predictor")
+# =====================================
+st.title("⚽ Football Match Predictor")
+st.caption("League & Champions League | Calibrated ML")
 
-st.subheader(f"Barcelona vs {opponent} ({venue})")
+st.sidebar.header("Match Setup")
 
-c1, c2, c3 = st.columns(3)
-c1.metric("Win Probability", f"{probs[2]*100:.1f}%")
-c2.metric("Draw Probability", f"{probs[1]*100:.1f}%")
-c3.metric("Loss Probability", f"{probs[0]*100:.1f}%")
+competition = st.sidebar.selectbox("Competition", list(COMPETITION_CODE.keys()))
+teams = sorted(df["team"].unique())
 
-# -------------------------------------------------
-# Probability bar chart
-# -------------------------------------------------
-fig, ax = plt.subplots()
-ax.bar(["Loss", "Draw", "Win"], probs)
-ax.set_ylim(0, 1)
-ax.set_ylabel("Probability")
-ax.set_title("Match Outcome Probabilities")
-st.pyplot(fig)
+team = st.sidebar.selectbox("Team", teams)
+opponent = st.sidebar.selectbox("Opponent", [t for t in teams if t != team])
+venue = st.sidebar.radio("Venue", ["Home", "Away"])
+home = 1 if venue == "Home" else 0
 
-# -------------------------------------------------
-# Key drivers
-# -------------------------------------------------
-st.subheader("Key Drivers")
+match_date = st.sidebar.date_input("Match Date", df["date"].max().date())
+match_date = pd.to_datetime(match_date)
 
-st.write(f"**Elo Difference:** {barca_elo - opp_elo:.1f}")
-st.write(f"**Form Difference (last 5 matches):** {barca_form['pts_avg_5'] - opp_form['pts_avg_5']:.2f}")
-st.write(f"**Home Advantage:** {'Yes' if HOME == 1 else 'No'}")
+st.sidebar.markdown("### 💰 Bookmaker Odds (Optional)")
+odd_win  = st.sidebar.number_input("Win odds",  min_value=1.01, value=2.0)
+odd_draw = st.sidebar.number_input("Draw odds", min_value=1.01, value=3.5)
+odd_loss = st.sidebar.number_input("Loss odds", min_value=1.01, value=3.0)
+
+if st.sidebar.button("Predict"):
+    st.info("🔍 Running prediction...")
+    with st.spinner("Calculating prediction..."):
+
+        t_form = latest_form(team, match_date)
+        o_form = latest_form(opponent, match_date)
+
+        if t_form and o_form:
+            tgf, tga, tpts = t_form
+            ogf, oga, opts = o_form
+            t_elo = latest_elo(team, match_date)
+            o_elo = latest_elo(opponent, match_date)
+
+            if t_elo and o_elo:
+                X = pd.DataFrame([{
+                    "team_gf_avg_5": tgf,
+                    "team_ga_avg_5": tga,
+                    "team_pts_avg_5": tpts,
+                    "opp_gf_avg_5": ogf,
+                    "opp_ga_avg_5": oga,
+                    "opp_pts_avg_5": opts,
+                    "elo_diff": t_elo - o_elo,
+                    "home": home,
+                    "competition": COMPETITION_CODE[competition]
+                }])
+
+                probs = model.predict_proba(X)[0]
+                st.success("✅ Prediction completed")
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Loss", f"{probs[0]*100:.1f}%")
+                c2.metric("Draw", f"{probs[1]*100:.1f}%")
+                c3.metric("Win",  f"{probs[2]*100:.1f}%")
+
+                sim = simulate_match(probs)
+                st.write("### 🔁 Match Simulation")
+                st.write(sim)
+
+                st.write("### 📉 Model vs Bookmaker")
+                st.write(f"Win edge: {probs[2] - (1/odd_win):.2f}")
+
+# =====================================
+# SEASON SIMULATION UI
+# =====================================
+st.divider()
+st.header("🏆 Season Simulation")
+
+season_year = st.selectbox("Season", sorted(df["season"].unique(), reverse=True))
+sim_runs = st.slider("Number of simulations", min_value=1,max_value=50,value = 30 ,step=5)
+
+if st.button("Simulate Season"):
+    with st.spinner("Simulating season..."):
+        sim_df = simulate_season(model, df, elo_df, season_year, sim_runs)
+        summary = summarize_season(sim_df)
+        st.dataframe(summary)
